@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from .forecasting import ForecastTask, PREDICTION_COLUMN, validate_frame
+from .environment_inputs import EnvironmentEncoder, fixed_site_environment, validate_environment_columns
 
 
 def _torch():
@@ -49,6 +50,7 @@ class MLPConfig:
     batch_size: int = 512
     weight_decay: float = 0.0001
     seed: int = 42
+    environment_columns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not self.hidden_sizes or any(type(n) is not int or n < 1 for n in self.hidden_sizes):
@@ -63,6 +65,7 @@ class MLPConfig:
             raise ValueError("weight_decay must be finite and nonnegative")
         if type(self.seed) is not int:
             raise ValueError("seed must be an integer")
+        validate_environment_columns(self.environment_columns)
 
 
 class OneYearMLPForecaster:
@@ -78,7 +81,10 @@ class OneYearMLPForecaster:
     recursive *fixed-origin* forecast, not rolling updating with observations.
 
     The forecast universe consists of squares observed at least once in train.
-    Additional metadata / site coordinates are not used by this first model.
+    Set config.environment_columns to consume fixed-origin environmental lags.
+    The same environment vector is reused at every recursive test horizon;
+    this avoids future climate leakage, but longer horizons incur covariate
+    staleness (a deliberate fixed-origin modelling assumption).
     """
 
     def __init__(self, config: MLPConfig | None = None) -> None:
@@ -88,6 +94,7 @@ class OneYearMLPForecaster:
         self._origin: int | None = None
         self._site_states: dict[object, tuple[float, bool]] | None = None
         self._network = None
+        self._env_encoder: EnvironmentEncoder | None = None
         self.history_: list[float] = []
         self.n_training_pairs_: int = 0
         self.n_missing_previous_: int = 0
@@ -106,7 +113,9 @@ class OneYearMLPForecaster:
         vals = pd.to_numeric(train.loc[valid, task.target], errors="raise").to_numpy(dtype=float)
         if not np.isfinite(vals).all() or (vals < 0).any():
             raise ValueError("Observed bird counts must be finite and nonnegative")
-        train = train.loc[valid, [*task.keys, task.target]].copy()
+        if any(c in (*task.keys, task.target) for c in self.config.environment_columns):
+            raise ValueError("Environmental features cannot be forecast keys or the bird target")
+        train = train.loc[valid, [*task.keys, task.target, *self.config.environment_columns]].copy()
         train[task.target] = vals
         if train.empty:
             raise ValueError("No observed training targets")
@@ -128,8 +137,11 @@ class OneYearMLPForecaster:
 
         prior = pairs["_previous_count"].to_numpy(dtype=float)
         missing = np.isnan(prior)
+        encoder = EnvironmentEncoder(self.config.environment_columns).fit(train)
+        environmental_inputs = encoder.transform(pairs)
         x = np.column_stack([
             np.log1p(np.where(missing, 0.0, prior)), missing.astype(float),
+            environmental_inputs,
         ]).astype("float32")
         y = np.log1p(pairs[task.target].to_numpy(dtype=float)).astype("float32").reshape(-1, 1)
 
@@ -138,7 +150,7 @@ class OneYearMLPForecaster:
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(self.config.seed)
             layers: list = []
-            input_dim = 2
+            input_dim = 2 + encoder.size
             for width in self.config.hidden_sizes:
                 layers.extend([nn.Linear(input_dim, width), nn.ReLU()])
                 input_dim = width
@@ -177,6 +189,7 @@ class OneYearMLPForecaster:
         self._species = species[0]
         self._origin = origin
         self._network = model
+        self._env_encoder = encoder
         self.n_training_pairs_ = len(pairs)
         self.n_missing_previous_ = int(missing.sum())
         return self
@@ -203,11 +216,18 @@ class OneYearMLPForecaster:
         import torch
         current = np.array([self._site_states[s][0] for s in sites], dtype=float)
         missing = np.array([self._site_states[s][1] for s in sites], dtype=float)
+        assert self._env_encoder is not None
+        future_environment = fixed_site_environment(
+            future, self.config.environment_columns, self._env_encoder
+        )
+        site_environment = (np.vstack([future_environment[str(site)] for site in sites])
+                            if self.config.environment_columns
+                            else np.empty((len(sites), 0), dtype="float32"))
         wanted_years = set(future[task.time_col].tolist())
         forecasts: dict[tuple[object, int], float] = {}
         with torch.no_grad():
             for year in range(self._origin + 1, int(future[task.time_col].max()) + 1):
-                inputs = np.column_stack([np.log1p(current), missing]).astype("float32")
+                inputs = np.column_stack([np.log1p(current), missing, site_environment]).astype("float32")
                 log_pred = self._network(torch.from_numpy(inputs)).numpy().reshape(-1)
                 # log1p(count) target. Counts cannot be negative.
                 current = np.expm1(np.clip(log_pred, 0.0, 20.0))

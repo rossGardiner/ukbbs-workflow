@@ -33,6 +33,7 @@ except ImportError as exc:
     raise ImportError("GraFITi adaptation requires PyTorch: python -m pip install torch") from exc
 
 from .forecasting import ForecastTask, PREDICTION_COLUMN, validate_frame
+from .environment_inputs import EnvironmentEncoder, fixed_site_environment, validate_environment_columns
 
 
 @dataclass(frozen=True)
@@ -49,6 +50,7 @@ class GraFITiConfig:
     weight_decay: float = 0.0001
     seed: int = 42
     device: str = "auto"
+    environment_columns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         for name in ("context_years", "max_horizon", "sites_per_graph", "latent_dim",
@@ -66,6 +68,7 @@ class GraFITiConfig:
             raise ValueError("seed must be an integer")
         if self.device not in ("auto", "cpu", "cuda"):
             raise ValueError("device must be 'auto', 'cpu', or 'cuda'")
+        validate_environment_columns(self.environment_columns)
 
 
 class _IncidentAttention(nn.Module):
@@ -130,6 +133,10 @@ class _SparsityGraphNetwork(nn.Module):
         super().__init__()
         d = config.latent_dim
         self.channel_embedding = nn.Embedding(config.sites_per_graph, d)
+        self.environment_projection = (
+            nn.Linear(2 * len(config.environment_columns), d)
+            if config.environment_columns else None
+        )
         self.time_linear = nn.Linear(1, d)
         self.edge_linear = nn.Linear(2, d)  # normalized log count + query indicator
         self.layers = nn.ModuleList(
@@ -138,7 +145,7 @@ class _SparsityGraphNetwork(nn.Module):
         self.readout = nn.Linear(3 * d, 1)
 
     def forward(self, years: torch.Tensor, values: torch.Tensor, observed: torch.Tensor,
-                query: torch.Tensor) -> torch.Tensor:
+                query: torch.Tensor, environment: torch.Tensor | None = None) -> torch.Tensor:
         if values.shape != observed.shape or observed.shape != query.shape:
             raise ValueError("Graph values and edge masks must share [B,T,C] shape")
         if (observed & query).any():
@@ -149,6 +156,10 @@ class _SparsityGraphNetwork(nn.Module):
         time = torch.sin(self.time_linear(years.unsqueeze(-1)))
         positions = torch.arange(c, device=values.device)
         channel = self.channel_embedding(positions).unsqueeze(0).expand(b, -1, -1)
+        if self.environment_projection is not None:
+            if environment is None or environment.shape != (b, c, self.environment_projection.in_features):
+                raise ValueError("Graph environment must be [batch, channels, 2 * feature_count]")
+            channel = channel + self.environment_projection(environment)
         raw = torch.stack([torch.where(observed, values, torch.zeros_like(values)),
                            query.to(values.dtype)], dim=-1)
         edge = torch.relu(self.edge_linear(raw)) * edges_present.unsqueeze(-1)
@@ -181,8 +192,15 @@ class GraFITiForecaster:
     This is a sparsity-graph model, not a geographic-neighbourhood GNN.
     """
 
-    def __init__(self, config: GraFITiConfig | None = None):
+    def __init__(self, config: GraFITiConfig | None = None, *,
+                 environment_table: pd.DataFrame | None = None):
         self.config = config or GraFITiConfig()
+        # Complete site x calendar year lagged features independent of bird
+        # detections. Include historical training origins and the *single*
+        # forecast-origin+1 row for every training square.
+        self._environment_frame = (environment_table.copy()
+                                   if environment_table is not None else None)
+        self._origin_environment: dict[str, np.ndarray] = {}
         self._task: ForecastTask | None = None
         self._network: _SparsityGraphNetwork | None = None
         self._species: str | None = None
@@ -192,10 +210,13 @@ class GraFITiForecaster:
         self._mean: float | None = None
         self._scale: float | None = None
         self._device: torch.device | None = None
+        self._env_encoder: EnvironmentEncoder | None = None
+        self._env_rows: dict[tuple[str, int], np.ndarray] = {}
         self.history_: list[float] = []
         self.n_training_graphs_: int = 0
 
-    def _make_graph(self, group: list[str], origin: int, *, labels: bool):
+    def _make_graph(self, group: list[str], origin: int, *, labels: bool,
+                    environment_override: dict[str, np.ndarray] | None = None):
         """Make one context+future graph using only history at/before origin."""
         assert self._counts is not None and self._mean is not None and self._scale is not None
         cfg = self.config
@@ -207,7 +228,17 @@ class GraFITiForecaster:
         query = np.zeros((ts, n), dtype=bool)
         targets = np.zeros((ts, n), dtype="float32")
         scored = np.zeros((ts, n), dtype=bool)
+        assert self._env_encoder is not None
+        environment = np.zeros((n, self._env_encoder.size), dtype="float32")
+        # Conditioning is anchored at *this example's* forecast origin.
+        # The vector for origin+1 consists only of climate years <= origin.
+        # Reuse it for all future query horizons, never future observed climate.
+        missing_env = self._env_encoder.all_missing(1)[0]
         for i, site in enumerate(group):
+            if self.config.environment_columns:
+                source = (environment_override.get(str(site)) if environment_override is not None
+                          else self._env_rows.get((str(site), origin + 1)))
+                environment[i] = missing_env if source is None else source
             for j, offset in enumerate(times.astype(int)):
                 year = origin + offset
                 if offset <= 0:
@@ -223,7 +254,7 @@ class GraFITiForecaster:
                         if target is not None and year <= self._origin:
                             targets[j, i] = (np.log1p(target) - self._mean) / self._scale
                             scored[j, i] = True
-        return times, values, observed, query, targets, scored
+        return times, values, observed, query, targets, scored, environment
 
     def fit(self, train: pd.DataFrame, task: ForecastTask) -> Self:
         validate_frame(train, task, labelled=True)
@@ -231,6 +262,9 @@ class GraFITiForecaster:
             raise ValueError('GraFITi requires group_cols=("OS_GRID_REF", "species")')
         data = train.copy()
         data[task.time_col] = _validate_calendar_years(data, task.time_col)
+        if any(c in (*task.keys, task.target) for c in self.config.environment_columns):
+            raise ValueError("Environmental features cannot be forecast keys or the bird target")
+        self._env_encoder = EnvironmentEncoder(self.config.environment_columns).fit(data)
         species = data["species"].unique()
         if len(species) != 1:
             raise ValueError("Fit one species at a time")
@@ -242,6 +276,43 @@ class GraFITiForecaster:
         sites = sorted(map(str, data["OS_GRID_REF"].unique()))
         groups = [sites[i:i + self.config.sites_per_graph]
                   for i in range(0, len(sites), self.config.sites_per_graph)]
+        if self.config.environment_columns:
+            frame = self._environment_frame
+            if frame is None:
+                raise ValueError(
+                    "GraFITi with environment_columns requires environment_table "
+                    "for all sites/years, independent of bird observations"
+                )
+            if not {"OS_GRID_REF", "year"}.issubset(frame.columns):
+                raise ValueError("environment_table requires OS_GRID_REF and year")
+            if frame[["OS_GRID_REF", "year"]].isna().any().any():
+                raise ValueError("environment_table has null keys")
+            if frame.assign(OS_GRID_REF=frame.OS_GRID_REF.astype(str)).duplicated(
+                ["OS_GRID_REF", "year"]
+            ).any():
+                raise ValueError("Duplicate square/year in environment_table")
+            origin = int(data[task.time_col].max())
+            years = pd.to_numeric(frame.year, errors="raise").to_numpy(dtype=float)
+            if (not np.isfinite(years).all() or (years != np.floor(years)).any() or
+                    (years > origin + 1).any()):
+                raise ValueError("environment_table must contain integer years <= origin+1")
+            encoded_full = self._env_encoder.transform(frame)
+            self._env_rows = {
+                (str(site), int(year)): encoded_full[i].copy()
+                for i, (site, year) in enumerate(zip(frame.OS_GRID_REF, years))
+            }
+            self._origin_environment = {
+                site: self._env_rows[(site, origin + 1)]
+                for site in sites if (site, origin + 1) in self._env_rows
+            }
+            missing = set(sites) - set(self._origin_environment)
+            if missing:
+                raise ValueError(
+                    f"environment_table missing forecast-origin features for {len(missing)} training sites"
+                )
+        else:
+            self._env_rows = {}
+            self._origin_environment = {}
         observed_data = data.loc[data[task.target].notna(), ["OS_GRID_REF", task.time_col, task.target]]
         counts = {(str(site), int(year)): float(value)
                   for site, year, value in observed_data.itertuples(index=False, name=None)}
@@ -261,12 +332,12 @@ class GraFITiForecaster:
         for old_origin in range(min_year + self.config.context_years - 1, self._origin):
             for group in groups:
                 sample = self._make_graph(group, old_origin, labels=True)
-                if sample[-1].any():
+                if sample[5].any():  # scored targets, not environmental features
                     samples.append(sample)
         if not samples:
             raise ValueError("No historical training graphs with observed future targets")
-        years, values, observed, query, targets, scored = (
-            torch.from_numpy(np.stack([sample[i] for sample in samples])) for i in range(6)
+        years, values, observed, query, targets, scored, environment = (
+            torch.from_numpy(np.stack([sample[i] for sample in samples])) for i in range(7)
         )
         if self.config.device == "cuda" and not torch.cuda.is_available():
             raise ValueError("CUDA requested but unavailable")
@@ -285,10 +356,10 @@ class GraFITiForecaster:
             order = torch.randperm(len(samples), generator=generator)
             total, weight = 0.0, 0
             for indices in order.split(self.config.batch_size):
-                yrs, x, xm, q, y, ym = (v[indices].to(device) for v in
-                                           (years, values, observed, query, targets, scored))
+                yrs, x, xm, q, y, ym, env = (v[indices].to(device) for v in
+                                           (years, values, observed, query, targets, scored, environment))
                 optimizer.zero_grad(set_to_none=True)
-                estimate = network(yrs, x, xm, q)
+                estimate = network(yrs, x, xm, q, env)
                 loss = ((estimate - y).square() * ym).sum() / ym.sum()
                 if not torch.isfinite(loss):
                     raise RuntimeError("GraFITi training produced nonfinite loss")
@@ -323,17 +394,37 @@ class GraFITiForecaster:
         training_sites = {site for group in self._groups for site in group}
         if not set(map(str, data["OS_GRID_REF"])).issubset(training_sites):
             raise ValueError("Test includes squares absent from training")
+        assert self._env_encoder is not None
+        if self.config.environment_columns:
+            # Optional cross-check of future columns against the full, frozen
+            # origin table; never condition graph nodes on requested test rows.
+            present = set(self.config.environment_columns) & set(data.columns)
+            if present and present != set(self.config.environment_columns):
+                raise ValueError("Only some environmental features are present in future")
+            if present:
+                requested_env = fixed_site_environment(
+                    data, self.config.environment_columns, self._env_encoder
+                )
+                for site, row in requested_env.items():
+                    if not np.allclose(row, self._origin_environment[site], atol=1e-5):
+                        raise ValueError(
+                            f"Test environment at {site} differs from frozen origin_environment"
+                        )
         predictions = {}
         with torch.no_grad():
             # Query every site/horizon, regardless of test observation status.
             # Therefore adding/removing a test row never changes a prediction.
             for group in self._groups:
-                sample = self._make_graph(group, self._origin, labels=False)
+                sample = self._make_graph(
+                    group, self._origin, labels=False,
+                    environment_override=self._origin_environment
+                )
                 years, values, observed, query = (
                     torch.from_numpy(arr).unsqueeze(0).to(self._device)
                     for arr in sample[:4]
                 )
-                estimate = self._network(years, values, observed, query)[0].cpu().numpy()
+                env = torch.from_numpy(sample[6]).unsqueeze(0).to(self._device)
+                estimate = self._network(years, values, observed, query, env)[0].cpu().numpy()
                 for i, site in enumerate(group):
                     for horizon in range(1, self.config.max_horizon + 1):
                         normalized = float(estimate[self.config.context_years + horizon - 1, i])
