@@ -5,20 +5,9 @@
 `upstream/models.py`, `upstream/run.py`, `upstream/README.md` and
 `upstream/requirements.txt` are byte-for-byte copies from
 `butterfly-forecast-sp01.zip`. The original butterfly benchmark expects its own
-reference data, which are not duplicated here. Do not edit the upstream files.
-`missing.py` implements UKBBS missing-observation extensions; `adapter.py`
-handles the UKBBS protocol. The public import is `ukbbs.statistical` because
-`stats-models` contains a hyphen. The existing UKBBS modules are unchanged.
-
-Use the repository source tree (`PYTHONPATH=src` or insert the repository's
-`src` directory in `sys.path`, as in the notebook). If building a wheel rather
-than running from source, include the `stats-models` directory and its nested
-Python files as package data in your build configuration. The original source
-archive did not include a root `pyproject.toml`, so this integration does not
-modify the build configuration. The additional dependencies are SciPy,
-scikit-learn and threadpoolctl; consult upstream/requirements.txt for the
-coauthor's exact reference versions. The integration tests were run on the
-versions present in the development environment, not the original pinned set.
+reference data, which are not duplicated here. The public import is
+`ukbbs.statistical`. Install the statistics extra for the adapters.
+See upstream/requirements.txt for the original dependency versions.
 
 ## Usage
 
